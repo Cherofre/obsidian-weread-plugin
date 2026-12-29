@@ -273,3 +273,9 @@ test('Cookie shelf compatibility requests a full sync with user identity', async
 	assert.match(f.calls[0].url, /\/shelf\/sync\?userVid=7&synckey=0&lectureSynckey=0/);
 	assert.equal(f.calls[0].headers.Cookie, 'wr_vid=7');
 });
+
+test('monthly statistics propagate throttling without a duplicate gateway request', async () => {
+	const f = fixture([Object.assign(new Error('too many requests'), { status: 429 })]);
+	await assert.rejects(f.router.getReadingStats('monthly', 123), /频繁/);
+	assert.equal(f.calls.length, 1);
+});

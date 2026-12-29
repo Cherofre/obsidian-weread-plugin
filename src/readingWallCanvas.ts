@@ -3,6 +3,9 @@ import {
 	fallbackColors,
 	formatBadgeHours,
 	formatTotalHours,
+	FOOTPRINT_NOTE,
+	footprintDuration,
+	wallSectionLabel,
 	rankReadingWall,
 	readingWallSections,
 	ORDER_LABELS,
@@ -550,7 +553,9 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 	} as typeof CALENDAR_DEFAULT;
 	const margin = 24;
 	const footerH = 44;
-	const plank = WALL_BOARD.plank;
+	const footprint = input.template === 'footprint';
+	const showTime = optionsOf(input).showReadingTime;
+	const plank = footprint ? 46 : WALL_BOARD.plank;
 	const coverGap = 12;
 	const inset = 12;
 	const labelH = 18;
@@ -572,7 +577,8 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 		)
 	);
 	const cellH = (rows: number): number => labelH + labelGap + rows * (L.coverH + plank);
-	const headH = 34 + 22;
+	const stackHead = footprint && innerW < 320;
+	const headH = 34 + 22 + (stackHead ? 32 : 0);
 	const cardH =
 		L.padTop +
 		headH +
@@ -605,17 +611,20 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 			weight: 600
 		}
 	);
-	text(ctx, all ? '历年书架墙' : '年度书架墙', left + yearW + 8, top + 11, 15, colors.muted);
+	text(ctx, footprint ? '阅读足迹' : all ? '历年书架墙' : '年度书架墙', left + yearW + 8, top + 11, 15, colors.muted);
 	// Right-aligned run: [count] 本读完 · [hours] 小时, both figures large like the panel.
 	const parts: [string, boolean][] = [
 		[String(input.summary.count), true],
-		['本读完', false]
+		[footprint ? '本读过' : '本读完', false]
 	];
-	if (optionsOf(input).showReadingTime)
+	if (footprint && showTime)
+		parts.push(['·', false], [footprintDuration(input.summary.readingTime), false]);
+	else if (showTime)
 		parts.push(['·', false], [formatTotalHours(input.summary.readingTime), true], ['小时', false]);
+	const countY = top + (stackHead ? 32 : 0);
 	let cursor = right;
 	for (const [value, big] of [...parts].reverse()) {
-		const w = text(ctx, value, cursor, big ? top + 3 : top + 13, big ? 24 : 12, big ? colors.ink : colors.muted, {
+		const w = text(ctx, value, cursor, big ? countY + 3 : countY + 13, big ? 24 : 12, big ? colors.ink : colors.muted, {
 			weight: big ? 600 : 400,
 			align: 'right'
 		});
@@ -625,7 +634,9 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 	for (let r = 0; r < rowCount; r++) {
 		const h = cellH(shelves[r]);
 		for (let c = 0; c < columns; c++) {
-			const section = sections[r * columns + c];
+			const index = r * columns + c;
+			const section = sections[index];
+			const state = input.summary.monthStates?.[order === 'asc' ? index : 11 - index];
 			if (!section) continue;
 			const list = section.books;
 			const x = left + c * (colW + L.gap);
@@ -634,7 +645,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 			});
 			text(
 				ctx,
-				list.length ? `${list.length} 本` : '无',
+				wallSectionLabel(list, state, showTime),
 				x + colW - 4,
 				y + 2,
 				11,
@@ -647,15 +658,23 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 				const rowTop = y + labelH + labelGap + shelf * (L.coverH + plank);
 				drawShelfBoard(ctx, x, rowTop + L.coverH, colW, colors);
 				list.slice(shelf * perRow, (shelf + 1) * perRow).forEach((book, i) => {
-					drawStandingBook(
-						ctx,
-						book,
-						input.covers,
-						x + inset + i * (L.coverW + coverGap),
-						rowTop - WALL_BOARD.setback,
-						L.coverW,
-						L.coverH
-					);
+					const bx = x + inset + i * (L.coverW + coverGap);
+					const by = rowTop - WALL_BOARD.setback;
+					drawStandingBook(ctx, book, input.covers, bx, by, L.coverW, L.coverH);
+					if (footprint && showTime)
+						text(ctx, footprintDuration(book.readingTime), bx + L.coverW / 2,
+							by + L.coverH + 24, 11, colors.ink, { align: 'center' });
+					if (footprint && book.finishedThisMonth) {
+						const cx = bx + L.coverW - 12;
+						ctx.beginPath();
+						ctx.arc(cx, by + 12, 9, 0, 2 * Math.PI);
+						ctx.fillStyle = '#187450';
+						ctx.fill();
+						ctx.strokeStyle = '#fff';
+						ctx.lineWidth = 1;
+						ctx.stroke();
+						text(ctx, '✓', cx, by + 6, 12, '#fff', { align: 'center', weight: 600 });
+					}
 				});
 			}
 		}
@@ -666,7 +685,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 		right: W - margin - 4,
 		y: H - footerH + 14,
 		size: 12,
-		stats: [`按读完时间${ORDER_LABELS[order]}`]
+		stats: [footprint ? FOOTPRINT_NOTE : `按读完时间${ORDER_LABELS[order]}`]
 	});
 	return canvas;
 }

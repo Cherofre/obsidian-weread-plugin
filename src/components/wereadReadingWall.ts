@@ -1,6 +1,7 @@
 /** Reading wall tab: read-only views of one year's (or every year's) books plus PNG export. Never writes notes. */
 import { App, Modal, Notice, setIcon } from 'obsidian';
 import { get } from 'svelte/store';
+import type ApiRouter from '../api-router';
 import type WereadBookshelfService from '../bookshelf';
 import {
 	READING_WALL_BACKGROUNDS,
@@ -11,6 +12,12 @@ import {
 	formatBadgeHours,
 	formatReadingHours,
 	formatTotalHours,
+	FOOTPRINT_NOTE,
+	footprintMonth,
+	footprintSummary,
+	footprintDuration,
+	wallSectionLabel,
+	type FootprintState,
 	rankReadingWall,
 	readingWallBooks,
 	readingWallCandidates,
@@ -47,8 +54,8 @@ import {
 	cachedToProgress,
 	readingWallAccountId
 } from '../readingWallCache';
-import type { BookshelfProgress } from '../models';
-import { WereadAccessError } from '../wereadProtocol';
+import type { BookshelfProgress, ReadingStatsResponse } from '../models';
+import { WereadAccessError, WereadUpgradeRequiredError } from '../wereadProtocol';
 import { loadCover, pngBlob } from './wereadQuoteShare';
 import type { WereadBookSelection } from './wereadLibrary';
 import { WereadPanel } from './wereadPanel';
@@ -58,7 +65,7 @@ type CoverCache = Map<string, Promise<HTMLImageElement | undefined>>;
 const COVER_CONCURRENCY = 6;
 const RENDER_DELAY = 200;
 
-const TEMPLATE_ICONS: Record<ReadingWallTemplate, string> = { calendar: 'calendar', top10: 'trophy' };
+const TEMPLATE_ICONS: Record<ReadingWallTemplate, string> = { calendar: 'calendar', footprint: 'footprints', top10: 'trophy' };
 
 /** Gold laurel branch drawn as SVG so the panel and the PNG share one motif. */
 function laurel(mirror: boolean): SVGSVGElement {
@@ -89,6 +96,10 @@ export class WereadReadingWallPanel extends WereadPanel {
 	private year: ReadingWallYear = new Date().getFullYear();
 	private template: ReadingWallTemplate = 'calendar';
 	private generation = 0;
+	private monthlyStats = new Map<number, { data: ReadingStatsResponse; fetchedAt: number }>();
+	private footprints: ReadingWallBook[] = [];
+	private monthStates: FootprintState[] = [];
+	private fetchingMonths = false;
 	private loading = false;
 	private progress = { done: 0, total: 0 };
 	private error?: string;
@@ -113,6 +124,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 		contentEl: HTMLElement,
 		app: App,
 		private bookshelf: WereadBookshelfService,
+		private api: Pick<ApiRouter, 'getReadingStats'>,
 		private onOpenBookDetail?: (selection: WereadBookSelection) => Promise<void>,
 		private progressCache?: ReadingWallProgressCache
 	) {
@@ -125,13 +137,24 @@ export class WereadReadingWallPanel extends WereadPanel {
 		// The panel shows exactly what will be exported, so share changes re-render it.
 		let shareKey = '';
 		let filterKey = '';
+		let accountKey = this.account();
+		let apiKey = get(settingsStore).wereadApiKey;
 		this.unsubscribeSettings = settingsStore.subscribe((settings) => {
+			const nextAccount = readingWallAccountId(settings);
+			if (accountKey !== nextAccount || apiKey !== settings.wereadApiKey) {
+				apiKey = settings.wereadApiKey;
+				accountKey = nextAccount;
+				this.monthlyStats.clear();
+				this.books = [];
+				if (this.bodyEl) void this.loadWall(false);
+				return;
+			}
 			// Blacklist edits apply at once; newly visible books may need their progress.
 			const nextFilter = JSON.stringify([settings.syncMode, settings.notesBlacklist]);
 			if (nextFilter !== filterKey) {
 				const firstFilter = filterKey === '';
 				filterKey = nextFilter;
-				if (!firstFilter && this.bodyEl && this.books.length) {
+				if (!firstFilter && this.bodyEl && (this.books.length || this.template === 'footprint')) {
 					void this.loadYear();
 					return;
 				}
@@ -175,7 +198,18 @@ export class WereadReadingWallPanel extends WereadPanel {
 			);
 			button.createSpan({ text: template.name });
 			button.onclick = () => {
+				if (this.template === template.id) return;
+				const wasFootprint = this.template === 'footprint';
 				this.template = template.id;
+				if (wasFootprint || this.template === 'footprint') {
+					if (this.template === 'footprint' && this.year === ALL_YEARS)
+						this.year = new Date().getFullYear();
+					// A shelf/progress load already in flight will finish in the new view.
+					if (!this.loading || this.fetchingMonths) {
+						void this.loadYear();
+						return;
+					}
+				}
 				this.render();
 			};
 			this.templateButtons.push(button);
@@ -223,6 +257,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 		this.generation += 1;
 		window.clearTimeout(this.renderTimer);
 		this.covers.clear();
+		this.monthlyStats.clear();
 		this.disconnectBoards();
 		this.templateButtons = [];
 		this.contentEl.empty();
@@ -231,6 +266,9 @@ export class WereadReadingWallPanel extends WereadPanel {
 	private async loadWall(force: boolean): Promise<void> {
 		const generation = ++this.generation;
 		this.error = undefined;
+		if (force) this.monthlyStats.clear();
+		this.footprints = [];
+		this.fetchingMonths = false;
 		this.warning = undefined;
 		this.loading = true;
 		this.progress = { done: 0, total: 0 };
@@ -279,9 +317,21 @@ export class WereadReadingWallPanel extends WereadPanel {
 
 	/** Progress requests only cover books that can belong to the selected year. */
 	private async loadYear(generation = ++this.generation): Promise<void> {
-		if (this.closed || this.error) return;
+		if (this.closed) return;
+		if (this.error) {
+			this.render();
+			return;
+		}
+		this.warning = undefined;
+		this.fetchingMonths = false;
+		this.footprints = [];
+		this.monthStates = [];
+		this.loading = true;
+		this.progress = { done: 0, total: 0 };
+		this.render();
 		this.years = readingWallYears(this.visibleBooks());
-		if (this.year !== ALL_YEARS && !this.years.includes(this.year)) this.year = this.years[0];
+		if (this.year !== ALL_YEARS && !this.years.includes(this.year) && this.template !== 'footprint')
+			this.year = this.years[0];
 		// Cached progress is reused: finished books until a manual refresh, unfinished ones
 		// within the TTL. Expired unfinished entries are dropped so they are fetched again.
 		const account = this.account();
@@ -293,6 +343,11 @@ export class WereadReadingWallPanel extends WereadPanel {
 		}
 		for (const book of this.books)
 			book.progress = this.bookshelf.getProgress(book.bookId, book.progress);
+		// For older years, only request finish markers for books actually on the monthly lists.
+		if (this.isFootprint()) {
+			await this.loadFootprints(generation);
+			return;
+		}
 		// Local note fallbacks are 'loaded' but carry no finish timestamp; only a remote
 		// progress entry in the service cache counts as known.
 		const candidates = readingWallCandidates(this.visibleBooks(), this.year);
@@ -321,6 +376,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 				this.scheduleRender();
 			});
 		} catch (error) {
+			if (this.closed || generation !== this.generation) return;
 			if (error instanceof WereadAccessError) this.warning = `${error.message} 已显示目前读取到的书。`;
 			else console.error('[weread plugin] 书墙阅读进度加载失败', error);
 		}
@@ -333,6 +389,85 @@ export class WereadReadingWallPanel extends WereadPanel {
 			this.years = [...this.years, selected].sort((x, y) => y - x);
 		this.loading = false;
 		window.clearTimeout(this.renderTimer);
+		this.renderTimer = undefined;
+		if (this.isFootprint() && !this.warning) await this.loadFootprints(generation);
+		else this.render();
+	}
+
+	// The tab can change while an awaited progress batch is running.
+	private isFootprint(): boolean {
+		return this.template === 'footprint';
+	}
+
+	/** Read at most twelve rankings, on demand, with no on-disk personal data. */
+	private async loadFootprints(generation: number): Promise<void> {
+		if (this.year === ALL_YEARS) return;
+		if (!get(settingsStore).wereadApiKey) {
+			this.loading = false;
+			this.warning = '阅读足迹需要在微信读书插件设置中填写 API Key。';
+			this.render();
+			return;
+		}
+		const year = this.year;
+		const now = new Date();
+		const months = year === now.getFullYear() ? now.getMonth() + 1 : 12;
+		const excluded = readingWallExcludedIds(get(settingsStore));
+		const shelf = new Map(this.books.map((book) => [book.bookId, book]));
+		this.fetchingMonths = this.loading = true;
+		this.progress = { done: 0, total: months };
+		this.monthStates = Array.from({ length: 12 }, (_, i) => i < months ? 'failed' : 'future');
+		this.render();
+		const stale = () => this.closed || generation !== this.generation;
+		for (let month = 0; month < months; month++) {
+			const start = new Date(year, month, 1).getTime() / 1000;
+			const cached = this.monthlyStats.get(start);
+			try {
+				const data = cached && Date.now() - cached.fetchedAt < READING_WALL_TTL_MS
+					? cached.data
+					: await this.api.getReadingStats('monthly', start);
+				if (stale()) return;
+				const result = footprintMonth(year, month, data, shelf, excluded);
+				if (data && result.state !== 'failed' && data !== cached?.data)
+					this.monthlyStats.set(start, { data, fetchedAt: Date.now() });
+				this.monthStates[month] = result.state;
+				this.footprints.push(...result.books);
+			} catch (error) {
+				if (stale()) return;
+				if (error instanceof WereadAccessError || error instanceof WereadUpgradeRequiredError) {
+					this.warning = error.message;
+					break;
+				}
+			}
+			this.progress.done++;
+			this.statusEl.setText(`正在读取每月阅读时长 ${this.progress.done}/${months}…`);
+		}
+		// Only mark a finish if the shelf provides the exact month. A missing badge
+		// never removes a book from the activity wall.
+		if (!this.warning) {
+			const visible = new Set(this.footprints.map((book) => book.bookId));
+			const ids = readingWallCandidates(this.visibleBooks(), year).filter(
+				(id) => visible.has(id) && this.bookshelf.getProgress(id).state !== 'loaded'
+			);
+			if (ids.length) {
+				try {
+					await this.bookshelf.loadProgressForBooks(ids);
+				} catch (error) {
+					if (stale()) return;
+					this.warning = error instanceof WereadAccessError ? error.message : '部分读完标记未加载。';
+				}
+				if (stale()) return;
+				const known = new Map(ids.map((id) => [id, this.bookshelf.getProgress(id)]));
+				void this.progressCache?.remember(this.account(), known);
+				for (const book of this.footprints) {
+					const finish = known.get(book.bookId)?.finishedDate;
+					if (finish) book.finishedThisMonth = finish >= book.time &&
+						finish < new Date(year, book.month + 1, 1).getTime() / 1000;
+				}
+			}
+		}
+		this.fetchingMonths = this.loading = false;
+		if (this.monthStates.includes('failed'))
+			this.warning = this.warning || '部分月份未加载，点击刷新重试。';
 		this.render();
 	}
 
@@ -374,6 +509,8 @@ export class WereadReadingWallPanel extends WereadPanel {
 	}
 
 	private current(): { books: ReadingWallBook[]; summary: ReadingWallSummary } {
+		if (this.template === 'footprint')
+			return { books: this.footprints, summary: footprintSummary(this.footprints, this.monthStates) };
 		const books = readingWallBooks(this.visibleBooks(), this.year);
 		return { books, summary: readingWallSummary(books) };
 	}
@@ -415,8 +552,14 @@ export class WereadReadingWallPanel extends WereadPanel {
 		if (this.closed || !this.bodyEl) return;
 		this.disconnectBoards();
 		this.yearSelect.empty();
-		this.yearSelect.createEl('option', { text: '全部年份', attr: { value: ALL_YEARS } });
-		for (const year of this.years.length ? this.years : [new Date().getFullYear()]) {
+		const footprint = this.template === 'footprint';
+		if (!footprint) this.yearSelect.createEl('option', { text: '全部年份', attr: { value: ALL_YEARS } });
+		// Reading can start years before the first recorded finish.
+		const currentYear = new Date().getFullYear();
+		const years = footprint
+			? Array.from({ length: currentYear - 2015 + 1 }, (_, index) => currentYear - index)
+			: this.years;
+		for (const year of years.length ? years : [currentYear]) {
 			this.yearSelect.createEl('option', {
 				text: `${year} 年`,
 				attr: { value: String(year) }
@@ -424,7 +567,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 		}
 		this.yearSelect.value = String(this.year);
 		this.yearSelect.disabled = !this.years.length;
-		this.orderButton.hidden = this.template !== 'calendar';
+		this.orderButton.hidden = this.template === 'top10';
 		const next = this.order === 'asc' ? 'desc' : 'asc';
 		const orderLabel = `时间${ORDER_LABELS[this.order]}（${this.order === 'asc' ? '1 月在前' : '12 月在前'}），点击切换为${ORDER_LABELS[next]}`;
 		this.orderButton.dataset.order = this.order;
@@ -445,7 +588,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 		this.statusEl.setText(
 			this.loading
 				? this.progress.total
-					? `正在读取阅读进度 ${this.progress.done}/${this.progress.total}…`
+					? `${this.fetchingMonths ? '正在读取每月阅读时长' : '正在读取阅读进度'} ${this.progress.done}/${this.progress.total}…`
 					: '正在加载书架…'
 				: ''
 		);
@@ -466,9 +609,9 @@ export class WereadReadingWallPanel extends WereadPanel {
 			if (this.loading) return;
 			const state = this.bodyEl.createDiv({
 				cls: 'weread-wall-empty',
-				text: this.year === ALL_YEARS ? '还没有读完的书' : `${this.year} 年还没有读完的书`
+				text: footprint ? `${this.year} 年暂无可展示的阅读足迹` : this.year === ALL_YEARS ? '还没有读完的书' : `${this.year} 年还没有读完的书`
 			});
-			state.createEl('small', { text: '书墙只收录有读完时间的书' });
+			state.createEl('small', { text: footprint ? '仅展示微信读书月榜中有阅读时长的图书' : '书墙只收录有读完时间的书' });
 			return;
 		}
 		if (this.template === 'top10') this.renderTop10(books, summary);
@@ -526,8 +669,9 @@ export class WereadReadingWallPanel extends WereadPanel {
 	 */
 	private renderCalendar(books: ReadingWallBook[], summary: ReadingWallSummary): void {
 		const all = this.year === ALL_YEARS;
+		const footprint = this.template === 'footprint';
 		const card = this.bodyEl.createDiv({
-			cls: `weread-wall-calendar${all ? ' is-all-years' : ''}`
+			cls: `weread-wall-calendar${all ? ' is-all-years' : ''}${footprint ? ' has-footprints' : ''}`
 		});
 		const colors = shelfColors(resolveWallPalette('calendar', this.share()));
 		card.style.setProperty('--shelf-card', colors.card);
@@ -553,12 +697,14 @@ export class WereadReadingWallPanel extends WereadPanel {
 			cls: 'weread-wall-cal-year',
 			text: readingWallYearLabel(this.year, books)
 		});
-		title.createSpan({ cls: 'weread-wall-cal-sub', text: all ? '历年书架墙' : '年度书架墙' });
+		title.createSpan({ cls: 'weread-wall-cal-sub', text: footprint ? '阅读足迹' : all ? '历年书架墙' : '年度书架墙' });
 		const count = head.createDiv({ cls: 'weread-wall-cal-count' });
 		count.createSpan({ cls: 'weread-wall-cal-num', text: String(summary.count) });
 		const share = this.share();
-		count.createSpan({ cls: 'weread-wall-cal-unit', text: '本读完' });
-		if (share.showReadingTime) {
+		count.createSpan({ cls: 'weread-wall-cal-unit', text: footprint ? '本读过' : '本读完' });
+		if (footprint && share.showReadingTime) {
+			count.createSpan({ cls: 'weread-wall-cal-unit', text: `· ${footprintDuration(summary.readingTime)}` });
+		} else if (share.showReadingTime) {
 			// Hours read get the same large figure as the book count.
 			count.createSpan({ cls: 'weread-wall-cal-sep', text: '·', attr: { 'aria-hidden': 'true' } });
 			count.createSpan({
@@ -568,22 +714,32 @@ export class WereadReadingWallPanel extends WereadPanel {
 			count.createSpan({ cls: 'weread-wall-cal-unit', text: '小时' });
 		}
 		const grid = card.createDiv({ cls: 'weread-wall-cal-grid' });
-		readingWallSections(books, this.year, this.order).forEach((section) => {
+		readingWallSections(books, this.year, this.order).forEach((section, index) => {
 			const cell = grid.createDiv({
 				cls: `weread-wall-month${section.books.length ? '' : ' is-empty'}`,
 				attr: { 'data-section': section.label }
 			});
 			const label = cell.createDiv({ cls: 'weread-wall-month-head' });
 			label.createEl('b', { text: section.label });
-			label.createSpan({ text: section.books.length ? `${section.books.length} 本` : '无' });
+			const state = summary.monthStates?.[this.order === 'asc' ? index : 11 - index];
+			label.createSpan({ text: wallSectionLabel(section.books, state, share.showReadingTime) });
 			const strip = cell.createDiv({ cls: 'weread-wall-month-covers' });
-			for (const book of section.books) this.cover(strip, book);
+			for (const book of section.books) {
+				const button = this.cover(strip, book);
+				if (!footprint) continue;
+				button.addClass('is-footprint');
+				button.setAttribute('aria-label', button.title);
+				if (book.finishedThisMonth)
+					button.createSpan({ cls: 'weread-wall-finished', text: '✓', attr: { title: '当月读完' } });
+				if (share.showReadingTime)
+					button.createSpan({ cls: 'weread-wall-duration', text: footprintDuration(book.readingTime) });
+			}
 			this.attachBoards(strip);
 		});
 		this.renderFooter(
 			this.bodyEl,
 			'weread-wall-cal-foot',
-			[`按读完时间${ORDER_LABELS[this.order]}`],
+			[footprint ? FOOTPRINT_NOTE : `按读完时间${ORDER_LABELS[this.order]}`],
 			this.signature()
 		);
 	}

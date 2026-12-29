@@ -162,6 +162,16 @@
 	color: var(--text-faint);
 }
 
+@container (max-width: 350px) {
+	.weread-wall .weread-wall-pill .weread-wall-pill-option {
+		padding: 0 7px;
+		font-size: 12px;
+	}
+	.weread-wall-pill-icon {
+		display: none;
+	}
+}
+
 /* ---------- shared cover ---------- */
 .weread-wall .weread-wall-cover {
 	position: relative;
@@ -410,6 +420,37 @@
 }
 .weread-wall .weread-wall-month-covers .weread-wall-cover:hover {
 	transform: translateY(-3px);
+}
+.weread-wall .weread-wall-month-covers .weread-wall-cover.is-footprint {
+	overflow: visible;
+}
+.weread-wall-duration {
+	position: absolute;
+	bottom: -37px;
+	left: 0;
+	width: 100%;
+	font-size: 11px;
+	line-height: 15px;
+	font-variant-numeric: tabular-nums;
+	color: var(--shelf-ink);
+	text-align: center;
+	white-space: nowrap;
+}
+.weread-wall-finished {
+	position: absolute;
+	top: 3px;
+	right: 3px;
+	width: 18px;
+	border-radius: 50%;
+	background: #187450;
+	color: white;
+	box-shadow: 0 0 0 1px white;
+	font: 600 12px/18px sans-serif;
+	text-align: center;
+}
+.weread-wall-calendar.has-footprints .weread-wall-month-covers {
+	row-gap: 46px;
+	padding-bottom: 46px;
 }
 .weread-wall-cal-foot {
 	display: flex;

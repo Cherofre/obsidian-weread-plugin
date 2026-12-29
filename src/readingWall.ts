@@ -1,8 +1,9 @@
 /** Pure reading-wall data rules shared by the panel and the PNG renderer (no DOM access). */
-import type { BookshelfProgress } from './models';
+import type { BookshelfProgress, ReadingStatsResponse } from './models';
 
 export const READING_WALL_TEMPLATES = [
 	{ id: 'calendar', name: '书架墙', description: '把读完的书按月份摆上书架' },
+	{ id: 'footprint', name: '阅读足迹', description: '按月查看有阅读时长的书，跨月阅读会重复展示' },
 	{ id: 'top10', name: '年度十本', description: '阅读时长最长的十本书' }
 ] as const;
 export type ReadingWallTemplate = (typeof READING_WALL_TEMPLATES)[number]['id'];
@@ -81,11 +82,13 @@ export interface ReadingWallBook {
 	author: string;
 	cover?: string;
 	category?: string;
-	/** 0-11, local time of the finish. */
+	/** 0-11, local month of the finish or recorded reading activity. */
 	month: number;
-	/** Finish time in seconds. */
+	/** Finish time, or the month start for a footprint, in seconds. */
 	time: number;
-	/** Total seconds spent on the book; 0 when unknown. */
+	/** Set only for monthly footprints. */
+	finishedThisMonth?: boolean;
+	/** Lifetime seconds for finished books, monthly seconds for footprints. */
 	readingTime: number;
 }
 
@@ -93,6 +96,8 @@ export interface ReadingWallSummary {
 	count: number;
 	readingTime: number;
 	topCategory?: string;
+	/** Indexed by calendar month, even when the display order is reversed. */
+	monthStates?: FootprintState[];
 }
 
 const yearOf = (seconds: number): number => new Date(seconds * 1000).getFullYear();
@@ -229,7 +234,11 @@ export function readingWallSections(
 	const sections = buildSections(books, year);
 	if (order === 'asc') return sections;
 	// Newest first: later months/years lead, and each shelf lists its latest finish first.
-	return sections.reverse().map((section) => ({ ...section, books: [...section.books].reverse() }));
+	return sections.reverse().map((section) =>
+		section.books[0]?.finishedThisMonth !== undefined
+			? section
+			: { ...section, books: [...section.books].reverse() }
+	);
 }
 
 function buildSections(books: ReadingWallBook[], year: ReadingWallYear): ReadingWallSection[] {
@@ -246,6 +255,86 @@ function buildSections(books: ReadingWallBook[], year: ReadingWallYear): Reading
 	for (let y = first; y <= last; y++) sections.push({ label: `${y}年`, books: [] });
 	books.forEach((book, i) => sections[years[i] - first].books.push(book));
 	return sections;
+}
+
+export const FOOTPRINT_NOTE = '按月度时长榜汇总，可能不全 · ✓ 当月读完';
+export type FootprintState = 'complete' | 'partial' | 'failed' | 'future';
+
+export interface FootprintMonth {
+	books: ReadingWallBook[];
+	state: FootprintState;
+}
+
+/** The monthly ranking is evidence of activity. Never fill gaps from start/end dates. */
+export function footprintMonth(
+	year: number,
+	month: number,
+	stats: ReadingStatsResponse | undefined,
+	shelf: Map<string, ReadingWallSource>,
+	excluded: Set<string>
+): FootprintMonth {
+	if (!Array.isArray(stats?.readLongest))
+		return { books: [], state: stats?.totalReadTime === 0 ? 'complete' : 'failed' };
+	const byId = new Map<string, ReadingWallBook>();
+	const time = new Date(year, month, 1).getTime() / 1000;
+	const end = new Date(year, month + 1, 1).getTime() / 1000;
+	for (const row of stats.readLongest) {
+		const meta = row?.book;
+		const id = String(meta?.bookId ?? '').trim();
+		const duration = positive(row?.readTime);
+		if (!meta || !id || !duration) continue;
+		const source = shelf.get(id);
+		if (source?.isArticle || excluded.has(id)) continue;
+		// Repeated ranking rows describe the same month's total, not separate sessions.
+		if ((byId.get(id)?.readingTime ?? 0) >= duration) continue;
+		const finish = source ? finishOf(source) : 0;
+		byId.set(id, {
+			bookId: id,
+			title: meta.title || source?.title || '未知书名',
+			author: meta.author || source?.author || '',
+			cover: meta.cover || source?.cover,
+			time,
+			month,
+			readingTime: duration,
+			finishedThisMonth: finish >= time && finish < end
+		});
+	}
+	const books = Array.from(byId.values()).sort((a, b) => b.readingTime - a.readingTime);
+	const reported = Number.parseInt(stats.readStat?.find((s) => s.stat === '读过')?.counts ?? '', 10);
+	const shown = books.reduce((sum, book) => sum + book.readingTime, 0);
+	const partial = reported > books.length || positive(stats.totalReadTime) > shown;
+	return { books, state: partial ? 'partial' : 'complete' };
+}
+
+export function footprintSummary(books: ReadingWallBook[], monthStates: FootprintState[]): ReadingWallSummary {
+	return {
+		count: new Set(books.map((book) => book.bookId)).size,
+		readingTime: books.reduce((sum, book) => sum + book.readingTime, 0),
+		monthStates
+	};
+}
+
+export function footprintDuration(seconds: number): string {
+	if (seconds < 60) return '<1分';
+	const minutes = Math.floor(seconds / 60);
+	if (minutes < 60) return `${minutes}分`;
+	return `${Math.floor(minutes / 60)}时${minutes % 60 ? (minutes % 60) + '分' : ''}`;
+}
+
+export function wallSectionLabel(
+	books: ReadingWallBook[],
+	state: FootprintState | undefined,
+	showTime: boolean
+): string {
+	if (state === 'failed') return '未加载';
+	if (state === 'future') return '—';
+	if (!books.length) return state === 'partial' ? '无可展示记录' : '无';
+	const sum = books.reduce((value, book) => value + book.readingTime, 0);
+	return [
+		state === 'partial' ? '部分' : '',
+		`${books.length} 本`,
+		state && showTime ? footprintDuration(sum) : ''
+	].filter(Boolean).join(' · ');
 }
 
 /** “2026”, or the finish-year span such as “2019–2026” for all years. */
@@ -293,6 +382,8 @@ export function formatTotalHours(seconds: number): string {
 
 export function statusLabel(book: ReadingWallBook, withYear = false): string {
 	const date = new Date(book.time * 1000);
+	if (book.finishedThisMonth !== undefined)
+		return `${book.month + 1}月阅读 ${footprintDuration(book.readingTime)}${book.finishedThisMonth ? ' · 当月读完' : ''}`;
 	const day = `${date.getMonth() + 1}月${date.getDate()}日读完`;
 	return withYear ? `${date.getFullYear()}年${day}` : day;
 }

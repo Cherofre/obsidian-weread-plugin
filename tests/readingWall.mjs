@@ -209,6 +209,11 @@ async function setup(t, width) {
 	await browser.viewport(width, 1000);
 	await browser.evaluate(`(() => { const s = document.createElement('script'); s.textContent = ${JSON.stringify(await bundle())}; document.head.append(s); })()`);
 	await browser.evaluate(`(async () => {
+		// Keep the synthetic current year and available months independent of the host clock.
+		const RealDate = window.Date;
+		window.Date = class extends RealDate {
+			constructor(...args) { super(...(args.length ? args : [2026, 11, 29, 12])); }
+		};
 		const sec = (m, d) => new Date(2026, m, d, 12).getTime() / 1000;
 		const titles = ${JSON.stringify(TITLES)}, cats = ${JSON.stringify(CATEGORIES)};
 		const books = titles.map((title, i) => ({ bookId: 'b' + i, title, author: '作者' + i, category: cats[i % cats.length],
@@ -239,7 +244,7 @@ async function setup(t, width) {
 		};
 		const host = document.createElement('div'); host.className = 'weread-library-panel'; host.id = 'host';
 		host.style.cssText = 'height:1000px;overflow:auto'; document.body.style.margin = '0'; document.body.append(host);
-		window.panel = new WallFixture.WereadReadingWallPanel(host, {}, wallService, async (selection) => { wallOpened.push(selection.bookId); });
+		window.panel = new WallFixture.WereadReadingWallPanel(host, {}, wallService, { getReadingStats: (...args) => window.wallStats(...args) }, async (selection) => { wallOpened.push(selection.bookId); });
 		await panel.onOpen();
 	})()`);
 	return browser;
@@ -276,7 +281,7 @@ for (const width of [1100, 420]) {
 		assert.equal(state.months, 12);
 		assert.equal(state.year, '2026');
 		assert.equal(Number(state.finished), TITLES.filter((_, i) => i % 7 !== 3).length);
-		assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('[data-template]')].map((b) => b.dataset.template)`), ['calendar', 'top10'], 'poster template is gone');
+		assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('[data-template]')].map((b) => b.dataset.template)`), ['calendar', 'footprint', 'top10']);
 		const pill = async () => browser.evaluate(`new Promise((resolve) => setTimeout(() => {
 			const thumb = document.querySelector('.weread-wall-pill-thumb').getBoundingClientRect();
 			const active = document.querySelector('.weread-wall-pill-option.is-active');
@@ -287,8 +292,8 @@ for (const width of [1100, 420]) {
 				fits: [...document.querySelectorAll('.weread-wall-pill-option')].every((b) => b.scrollWidth <= b.clientWidth + 1) && box.right <= document.getElementById('host').getBoundingClientRect().right + 1 });
 		}, 300))`);
 		const before = await pill();
-		assert.deepEqual(before.icons, ['calendar', 'trophy']);
-		assert.deepEqual(before.labels, ['书架墙', '年度十本']);
+		assert.deepEqual(before.icons, ['calendar', 'footprints', 'trophy']);
+		assert.deepEqual(before.labels, ['书架墙', '阅读足迹', '年度十本']);
 		assert.equal(before.active, 'calendar');
 		assert.equal(before.under, true, 'thumb sits under the selected option');
 		assert.equal(before.fits, true, 'pill options fit');
@@ -506,7 +511,7 @@ test('the wall is served from cache until refresh or expiry; a rejected key show
 				const known = ids.filter((id) => id !== 'u1');
 				if (ids.includes('u1')) { const p = { state: 'loaded', finishedDate: 0, readingTime: 60 }; this.cache.set('u1', p); onUpdate('u1', p); }
 				return wallService.loadProgressForBooks.call({ }, known, (id, p) => { this.cache.set(id, p); onUpdate(id, p); }); } });
-		const open = async (service) => { const p = new WallFixture.WereadReadingWallPanel(host, {}, service, async () => {}, new WallFixture.ReadingWallProgressCache(adapter, 'plugins/weread', () => now)); await p.onOpen(); await settle(); await new Promise((r) => setTimeout(r, 50)); return p; };
+		const open = async (service) => { const p = new WallFixture.WereadReadingWallPanel(host, {}, service, {}, async () => {}, new WallFixture.ReadingWallProgressCache(adapter, 'plugins/weread', () => now)); await p.onOpen(); await settle(); await new Promise((r) => setTimeout(r, 50)); return p; };
 		const s1 = freshService(false); const p1 = await open(s1);
 		const first = { collections: s1.collections, requested: s1.requested.length, covers: covers() }; await p1.onClose();
 		now += TTL - 60000;
@@ -763,4 +768,133 @@ test('reading wall source stays read-only', () => {
 	const source = readFileSync('src/components/wereadReadingWall.ts', 'utf8');
 	assert(!/vault\.(modify|process|delete|rename)|favoritesService|syncNotebooks/.test(source));
 	assert(existsSync('src/components/wereadReadingWall.css'));
+});
+
+test('footprints only use positive monthly book times, with unique annual counts and no gap filling', () => {
+	const shelf = new Map([
+		['novel', book('novel', { progress: loaded(sec(2026, 6, 6)) })],
+		['article', book('article', { isArticle: true })]
+	]);
+	const row = (bookId, readTime) => ({ book: { bookId, title: '长篇小说' }, readTime });
+	const month = (m, rows) => wall.footprintMonth(2026, m - 1, { readLongest: rows }, shelf, new Set(['hidden']));
+	const march = month(3, [row('novel', 900), row('novel', 900), row('hidden', 10),
+		row('article', 120), row('empty', 0), { albumInfo: {}, readTime: 200 }]);
+	const june = month(6, [row('novel', 3600), row('unfinished', 60)]);
+	const entries = [...march.books, ...june.books];
+	assert.deepEqual(entries.map(b => [b.bookId, b.finishedThisMonth]), [
+		['novel', false], ['novel', true], ['unfinished', false]
+	]);
+	assert.deepEqual(wall.footprintSummary(entries, []), { count: 2, readingTime: 4560, monthStates: [] });
+	assert.equal(wall.readingWallMonths(entries)[3].length, 0);
+	assert.equal(wall.footprintMonth(2026, 0, undefined, shelf, new Set()).state, 'failed');
+	assert.equal(wall.footprintMonth(2026, 0, { totalReadTime: 0 }, shelf, new Set()).state, 'complete');
+	assert.equal(wall.footprintMonth(2026, 0, { readStat: [{ stat: '读过', counts: '3本' }],
+		readLongest: [row('novel', 500)] }, shelf, new Set()).state, 'partial');
+});
+
+test('monthly footprint shows ongoing books, finish badge, missing months and matching PNG', {
+	skip: !chromeAvailable, timeout: 60000
+}, async (t) => {
+	const browser = await setup(t, 1100);
+	const result = await browser.evaluate(`(async () => {
+		window.monthCalls = [];
+		window.wallStats = async (mode, ts) => {
+			const m = new Date(ts * 1000).getMonth() + 1;
+			monthCalls.push([mode, m]);
+			if (m === 1) return undefined;
+			const readLongest = [];
+			if (m >= 3 && m <= 6) readLongest.push({book: {bookId:'b5', title:'长篇小说'}, readTime:3600});
+			if (m === 4) readLongest.push({book: {bookId:'b3', title:'在读'}, readTime:600});
+			return {readLongest, totalReadTime: m === 4 ? 6000 : 0};
+		};
+		document.querySelector('[data-template="footprint"]').click();
+		while (panel.loading) await new Promise(resolve => setTimeout(resolve, 10));
+		const inspect = () => [...document.querySelectorAll('.weread-wall-month')].map(node => [
+			node.dataset.section, node.querySelector('.weread-wall-month-head span').textContent,
+			node.querySelectorAll('.weread-wall-cover').length, node.querySelectorAll('.weread-wall-finished').length
+		]);
+		const months = inspect();
+		const count = document.querySelector('.weread-wall-cal-count').textContent;
+		const labels = [...document.querySelectorAll('.weread-wall-duration')].map(node => node.textContent);
+		document.querySelector('.weread-wall-order').click();
+		const reverse = inspect();
+		const { books, summary } = panel.current();
+		const draw = (showReadingTime) => {
+			const out = [];
+			const orig = CanvasRenderingContext2D.prototype.fillText;
+			CanvasRenderingContext2D.prototype.fillText = function(value, ...args) {
+				out.push(value);
+				return orig.call(this, value, ...args);
+			};
+			try {
+				WallFixture.renderReadingWallCanvas({template:'footprint', year:2026, books, summary, order:'desc',
+					options:{...WallFixture.wall.DEFAULT_READING_WALL_SHARE, showReadingTime}});
+			} finally { CanvasRenderingContext2D.prototype.fillText = orig; }
+			return out;
+		};
+		return { months, reverse, count, labels, shown:draw(true), hidden:draw(false), calls:monthCalls };
+	})()`);
+	assert.deepEqual(result.months.slice(0, 6), [
+		['1月', '未加载', 0, 0], ['2月', '无', 0, 0], ['3月', '1 本 · 1时', 1, 0],
+		['4月', '部分 · 2 本 · 1时10分', 2, 0], ['5月', '1 本 · 1时', 1, 0], ['6月', '1 本 · 1时', 1, 1]
+	]);
+	assert.deepEqual(result.reverse, [...result.months].reverse());
+	assert.equal(result.count, '2本读过· 4时10分');
+	assert.deepEqual(result.labels, ['1时', '1时', '10分', '1时', '1时']);
+	assert.equal(result.shown.filter(x => x === '✓').length, 1);
+	assert(result.shown.includes('4时10分') && result.shown.includes('未加载'));
+	assert(!result.hidden.some(x => /\d[时分]/.test(x)));
+	assert(result.calls.every(([mode, m], i) => mode === 'monthly' && m === i + 1));
+	await browser.evaluate(`document.querySelector('.weread-wall-order').click()`);
+	for (const width of [1100, 360]) {
+		await browser.viewport(width, 1000);
+		const layout = await browser.evaluate(`(() => {
+			const host = document.getElementById('host');
+			const labels = [...host.querySelectorAll('.weread-wall-duration')];
+			return { overflow: host.scrollWidth - host.clientWidth,
+				fits: labels.every(el => el.scrollWidth <= el.clientWidth + 1 &&
+					el.getBoundingClientRect().bottom <= el.closest('.weread-wall-month').getBoundingClientRect().bottom + 1) };
+		})()`);
+		assert(layout.overflow <= 1 && layout.fits, JSON.stringify(layout));
+		if (process.env.READING_WALL_SCREENSHOTS)
+			await browser.screenshot(path.join(process.env.READING_WALL_SCREENSHOTS, 'footprint-' + width + '.png'));
+	}
+	const retried = await browser.evaluate(`(async () => {
+		const before = monthCalls.length;
+		document.querySelector('[data-template="calendar"]').click();
+		while (panel.loading) await new Promise(resolve => setTimeout(resolve, 10));
+		document.querySelector('[data-template="footprint"]').click();
+		while (panel.loading) await new Promise(resolve => setTimeout(resolve, 10));
+		return monthCalls.slice(before);
+	})()`);
+	assert.deepEqual(retried, [['monthly', 1]], 'only failed months need retrying');
+});
+
+test('footprint changes year without mixing late results and stops on throttling', {
+	skip: !chromeAvailable, timeout: 60000
+}, async (t) => {
+	const browser = await setup(t, 1100);
+	const result = await browser.evaluate(`(async () => {
+		let release;
+		const pending = new Promise(resolve => { release = resolve; });
+		const calls = [];
+		window.wallStats = async (_, ts) => {
+			const year = new Date(ts * 1000).getFullYear();
+			calls.push(year);
+			if (year === 2026) return pending;
+			if (calls.length === 3) throw new WallFixture.WereadAccessError('请求过于频繁', 429);
+			return {readLongest:[{book: {bookId:'abc', title:'往年在读'}, readTime:30}]};
+		};
+		document.querySelector('[data-template="footprint"]').click();
+		while (!calls.length) await new Promise(resolve => setTimeout(resolve, 5));
+		const select = document.querySelector('.weread-wall-year');
+		select.value = '2024';
+		select.dispatchEvent(new Event('change'));
+		while (panel.loading) await new Promise(resolve => setTimeout(resolve, 5));
+		release({readLongest:[{book:{bookId:'old', title:'过期响应'}, readTime:999}]});
+		await new Promise(resolve => setTimeout(resolve, 10));
+		return { calls, year:select.value, ids:panel.current().books.map(b => b.bookId),
+			warning:document.querySelector('.weread-wall-status').textContent };
+	})()`);
+	assert.deepEqual(result, {calls:[2026, 2024, 2024], year:'2024', ids:['abc'], warning:'请求过于频繁'});
 });

@@ -5,7 +5,7 @@ import ApiManager from './api';
 import ApiV2Manager from './api-v2';
 import { settingsStore } from './settings';
 import { get } from 'svelte/store';
-import { WereadUpgradeRequiredError } from './wereadProtocol';
+import { WereadAccessError, WereadUpgradeRequiredError } from './wereadProtocol';
 import type {
 	HighlightResponse,
 	BookReviewResponse,
@@ -213,7 +213,7 @@ class ApiRouter {
 				const result = await this.v2Manager.getReadingStats(mode, baseTime);
 				if (result) return result as ReadingStatsResponse;
 			} catch (e) {
-				if (e instanceof WereadUpgradeRequiredError) throw e;
+				if (e instanceof WereadUpgradeRequiredError || e instanceof WereadAccessError) throw e;
 				console.warn('V2 getReadingStats 调用失败，回退到 V1', e);
 			}
 		}

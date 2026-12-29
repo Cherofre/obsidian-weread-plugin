@@ -243,6 +243,7 @@ export class WereadLibraryView extends ItemView {
 										element,
 										this.app,
 										this.bookshelf,
+										this.api,
 										(selection) => this.openBookDetail(selection),
 										this.app.vault?.adapter
 											? new ReadingWallProgressCache(
