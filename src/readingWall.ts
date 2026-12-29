@@ -257,7 +257,7 @@ function buildSections(books: ReadingWallBook[], year: ReadingWallYear): Reading
 	return sections;
 }
 
-export const FOOTPRINT_NOTE = '按月度时长榜汇总，可能不全 · ✓ 当月读完';
+export const FOOTPRINT_NOTE = '仅统计微信读书月榜中的图书';
 export type FootprintState = 'complete' | 'partial' | 'failed' | 'future';
 
 export interface FootprintMonth {
@@ -331,7 +331,6 @@ export function wallSectionLabel(
 	if (!books.length) return state === 'partial' ? '无可展示记录' : '无';
 	const sum = books.reduce((value, book) => value + book.readingTime, 0);
 	return [
-		state === 'partial' ? '部分' : '',
 		`${books.length} 本`,
 		state && showTime ? footprintDuration(sum) : ''
 	].filter(Boolean).join(' · ');

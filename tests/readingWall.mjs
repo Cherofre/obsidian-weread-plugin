@@ -809,17 +809,15 @@ test('monthly footprint shows ongoing books, finish badge, missing months and ma
 		};
 		document.querySelector('[data-template="footprint"]').click();
 		while (panel.loading) await new Promise(resolve => setTimeout(resolve, 10));
-		const inspect = () => [...document.querySelectorAll('.weread-wall-month')].map(node => [
-			node.dataset.section, node.querySelector('.weread-wall-month-head span').textContent,
-			node.querySelectorAll('.weread-wall-cover').length, node.querySelectorAll('.weread-wall-finished').length
-		]);
+		const inspect = () => [...document.querySelectorAll('.weread-footprint-target')].map(b => +b.dataset.month);
 		const months = inspect();
-		const count = document.querySelector('.weread-wall-cal-count').textContent;
-		const labels = [...document.querySelectorAll('.weread-wall-duration')].map(node => node.textContent);
+		const count = document.querySelector('.weread-footprint-page').getAttribute('aria-label');
+		const labels = [...document.querySelectorAll('.weread-footprint-target')].map(node => node.title);
+		document.querySelector('.weread-footprint-target').click();
 		document.querySelector('.weread-wall-order').click();
 		const reverse = inspect();
 		const { books, summary } = panel.current();
-		const draw = (showReadingTime) => {
+		const draw = (showReadingTime, portrait) => {
 			const out = [];
 			const orig = CanvasRenderingContext2D.prototype.fillText;
 			CanvasRenderingContext2D.prototype.fillText = function(value, ...args) {
@@ -827,38 +825,26 @@ test('monthly footprint shows ongoing books, finish badge, missing months and ma
 				return orig.call(this, value, ...args);
 			};
 			try {
-				WallFixture.renderReadingWallCanvas({template:'footprint', year:2026, books, summary, order:'desc',
+				const c = WallFixture.renderReadingWallCanvas({template:'footprint', year:2026, books, summary, order:'desc', portrait,
 					options:{...WallFixture.wall.DEFAULT_READING_WALL_SHARE, showReadingTime}});
+				return { out, size:[c.width, c.height] };
 			} finally { CanvasRenderingContext2D.prototype.fillText = orig; }
-			return out;
 		};
-		return { months, reverse, count, labels, shown:draw(true), hidden:draw(false), calls:monthCalls };
+		return { months, reverse, count, labels, shown:draw(true,false), hidden:draw(false,true), calls:monthCalls, opened:wallOpened };
 	})()`);
-	assert.deepEqual(result.months.slice(0, 6), [
-		['1月', '未加载', 0, 0], ['2月', '无', 0, 0], ['3月', '1 本 · 1时', 1, 0],
-		['4月', '部分 · 2 本 · 1时10分', 2, 0], ['5月', '1 本 · 1时', 1, 0], ['6月', '1 本 · 1时', 1, 1]
-	]);
+	assert.deepEqual(result.months, [3, 4, 4, 5, 6]);
 	assert.deepEqual(result.reverse, [...result.months].reverse());
-	assert.equal(result.count, '2本读过· 4时10分');
-	assert.deepEqual(result.labels, ['1时', '1时', '10分', '1时', '1时']);
-	assert.equal(result.shown.filter(x => x === '✓').length, 1);
-	assert(result.shown.includes('4时10分') && result.shown.includes('未加载'));
-	assert(!result.hidden.some(x => /\d[时分]/.test(x)));
+	assert.equal(result.count, '2026 阅读足迹 · 2 本读过 · 4时10分');
+	assert.deepEqual(result.opened, ['b5']);
+	assert.equal(result.labels.filter(text => text.includes('当月读完')).length, 1);
+	assert.deepEqual(result.shown.size, [2400, 1600]);
+	assert.deepEqual(result.hidden.size, [1800, 2400]);
+	assert.equal(result.shown.out.filter(x => x === '✓').length, 1);
+	assert(result.shown.out.includes('2 本 · 1时10分') && result.shown.out.includes('未加载'));
+	assert(result.shown.out.includes('仅统计微信读书月榜中的图书') || result.shown.out.some(v => v.includes('月榜')));
+	assert(!result.hidden.out.some(x => /\d[时分]|小时|^分$/.test(x)));
 	assert(result.calls.every(([mode, m], i) => mode === 'monthly' && m === i + 1));
 	await browser.evaluate(`document.querySelector('.weread-wall-order').click()`);
-	for (const width of [1100, 360]) {
-		await browser.viewport(width, 1000);
-		const layout = await browser.evaluate(`(() => {
-			const host = document.getElementById('host');
-			const labels = [...host.querySelectorAll('.weread-wall-duration')];
-			return { overflow: host.scrollWidth - host.clientWidth,
-				fits: labels.every(el => el.scrollWidth <= el.clientWidth + 1 &&
-					el.getBoundingClientRect().bottom <= el.closest('.weread-wall-month').getBoundingClientRect().bottom + 1) };
-		})()`);
-		assert(layout.overflow <= 1 && layout.fits, JSON.stringify(layout));
-		if (process.env.READING_WALL_SCREENSHOTS)
-			await browser.screenshot(path.join(process.env.READING_WALL_SCREENSHOTS, 'footprint-' + width + '.png'));
-	}
 	const retried = await browser.evaluate(`(async () => {
 		const before = monthCalls.length;
 		document.querySelector('[data-template="calendar"]').click();
@@ -897,4 +883,60 @@ test('footprint changes year without mixing late results and stops on throttling
 			warning:document.querySelector('.weread-wall-status').textContent };
 	})()`);
 	assert.deepEqual(result, {calls:[2026, 2024, 2024], year:'2024', ids:['abc'], warning:'请求过于频繁'});
+});
+
+test('a whole year fits one pane and the sharing preview switches format without scrolling', {
+	skip: !chromeAvailable, timeout: 60000
+}, async (t) => {
+	const browser = await setup(t, 1318);
+	await browser.evaluate(`(async () => {
+		window.wallStats = async (_, ts) => {
+			const n = [4,5,1,1,1,5,4,3,2,3,4,4][new Date(ts * 1000).getMonth()];
+			const readLongest = panel.books.slice(0,n).map((book,j) => ({
+				book, readTime: 12345 - j * 1234
+			}));
+			return {readLongest, totalReadTime: 60000};
+		};
+		document.querySelector('[data-template="footprint"]').click();
+		while (panel.loading) await new Promise(resolve => setTimeout(resolve, 10));
+	})()`);
+	for (const [width,height] of [[1318,924],[960,560],[360,670]]) {
+		await browser.viewport(width, height);
+		const g = await browser.evaluate(`(async () => {
+			const host = document.querySelector('#host');
+			host.style.height = '${height}px';
+			await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+			const rects = [...host.querySelectorAll('.weread-footprint-target')].map(el => el.getBoundingClientRect());
+			const c = host.querySelector('canvas');
+			const page = c.getBoundingClientRect();
+			return {x:host.scrollWidth-host.clientWidth,y:host.scrollHeight-host.clientHeight,
+				count:rects.length, portrait:c.width < c.height,
+				inside:rects.every(r=>r.left>=page.left && r.right<=page.right && r.top>=page.top && r.bottom<=page.bottom),
+				hit:rects.every(r=>document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.matches('.weread-footprint-target')),
+				min:Math.min(...rects.map(r=>r.width))};
+		})()`);
+		assert(g.x <= 1 && g.y <= 1 && g.inside && g.hit && g.min >= 18, JSON.stringify(g));
+		assert.equal(g.count, 37);
+		assert.equal(g.portrait, width < height);
+		if (process.env.READING_WALL_SCREENSHOTS)
+			await browser.screenshot(path.join(process.env.READING_WALL_SCREENSHOTS, 'poster-' + width + '.png'));
+	}
+	await browser.viewport(1600, 1000);
+	const sizes = await browser.evaluate(`(async () => {
+		document.querySelector('.weread-wall-export').click();
+		const results=[];
+		for (const b of document.querySelectorAll('.weread-wall-export-side .weread-wall-seg button')) {
+			b.click();
+			const preview = document.querySelector('.weread-wall-export-preview');
+			const expected = b.textContent.startsWith('横') ? 2400 : 1800;
+			for(let i=0; i<200 && preview.querySelector('img')?.naturalWidth!==expected; i++)
+				await new Promise(r=>requestAnimationFrame(r));
+			if (preview.querySelector('img')?.naturalWidth !== expected)
+				throw Error(document.querySelector('.weread-wall-export-status')?.textContent);
+			results.push([preview.querySelector('img')?.naturalWidth,preview.scrollHeight-preview.clientHeight]);
+		}
+		wallModal.close();
+		return results;
+	})()`);
+	assert.deepEqual(sizes, [[2400,0],[1800,0]]);
 });

@@ -12,11 +12,9 @@ import {
 	formatBadgeHours,
 	formatReadingHours,
 	formatTotalHours,
-	FOOTPRINT_NOTE,
 	footprintMonth,
 	footprintSummary,
 	footprintDuration,
-	wallSectionLabel,
 	type FootprintState,
 	rankReadingWall,
 	readingWallBooks,
@@ -43,6 +41,7 @@ import {
 	WALL_PALETTES,
 	type ReadingWallLayout,
 	renderReadingWallCanvas,
+	renderFootprintPoster,
 	resolveWallPalette,
 	shelfColors,
 	WALL_BOARD
@@ -596,6 +595,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 		this.statusEl.classList.toggle('is-warning', !this.loading && Boolean(this.warning));
 		this.statusEl.hidden = !this.loading && !this.warning;
 		this.bodyEl.empty();
+		this.bodyEl.classList.toggle('is-poster', footprint && books.length > 0);
 		if (this.error) {
 			const state = this.bodyEl.createDiv({ cls: 'weread-wall-empty', text: this.error });
 			if (this.error !== '登录微信读书后即可生成书墙')
@@ -615,7 +615,79 @@ export class WereadReadingWallPanel extends WereadPanel {
 			return;
 		}
 		if (this.template === 'top10') this.renderTop10(books, summary);
+		else if (footprint) this.renderFootprint(books, summary);
 		else this.renderCalendar(books, summary);
+	}
+
+	private renderFootprint(books: ReadingWallBook[], summary: ReadingWallSummary): void {
+		const host = this.bodyEl;
+		const page = host.createDiv({ cls: 'weread-footprint-page' });
+		const options = this.share();
+		const count = `${summary.count} 本读过`;
+		const duration = options.showReadingTime ? ` · ${footprintDuration(summary.readingTime)}` : '';
+		page.setAttribute('role', 'group');
+		page.setAttribute('aria-label', `${this.year} 阅读足迹 · ${count}${duration}`);
+		let previous: boolean | undefined;
+		const fit = () => {
+			const width = host.clientWidth;
+			const height = host.clientHeight;
+			if (!width || !height) return;
+			const portrait = width / height < 1.05;
+			const ratio = portrait ? 0.75 : 1.5;
+			const w = Math.min(width, height * ratio);
+			page.style.width = `${w}px`;
+			page.style.height = `${w / ratio}px`;
+			if (previous === portrait) return;
+			previous = portrait;
+			host.classList.toggle('is-portrait', portrait);
+			page.empty();
+			const images = new Map<string, Promise<HTMLImageElement | undefined>>();
+			const input = {
+				template: this.template, year: this.year, order: this.order, books, summary,
+				options, signature: this.signature(), portrait
+			};
+			const poster = renderFootprintPoster(input, ({ book, x, y, w, h }, paint) => {
+				const title = [book.title, book.author, statusLabel(book)].filter(Boolean).join(' · ');
+				const button = page.createEl('button', {
+					cls: 'clickable-icon weread-footprint-target',
+					attr: { type: 'button', title, 'aria-label': title, 'data-month': String(book.month + 1) }
+				});
+				Object.assign(button.style, {
+					left: `${100 * x}%`, top: `${100 * y}%`, width: `${100 * w}%`, height: `${100 * h}%`
+				});
+				button.onclick = () => this.openBook(book);
+				const url = book.cover;
+				if (!url) return;
+				let image = images.get(url);
+				if (image === undefined) {
+					image = new Promise<HTMLImageElement | undefined>((resolve) => {
+						const img = page.ownerDocument.createElement('img');
+						img.onload = () => resolve(img);
+						img.onerror = () => resolve(undefined);
+						img.src = url;
+					});
+					images.set(url, image);
+				}
+				// Only the on-screen canvas uses remote images. Export fetches CORS-safe copies.
+				void image.then((img) => {
+					if (img && button.isConnected) paint(img);
+				});
+			});
+			poster.setAttribute('aria-hidden', 'true');
+			page.prepend(poster);
+		};
+		fit();
+		const observer = new ResizeObserver(fit);
+		observer.observe(host);
+		this.boardObservers.push(observer);
+	}
+
+	private openBook(book: ReadingWallBook): void {
+		void this.onOpenBookDetail?.({
+			bookId: book.bookId,
+			bookTitle: book.title,
+			bookCover: book.cover
+		});
 	}
 
 	private cover(parent: HTMLElement, book: ReadingWallBook, cls = ''): HTMLButtonElement {
@@ -652,14 +724,7 @@ export class WereadReadingWallPanel extends WereadPanel {
 			};
 			image.src = book.cover;
 		} else fallback();
-		button.onclick = () => {
-			if (this.onOpenBookDetail)
-				void this.onOpenBookDetail({
-					bookId: book.bookId,
-					bookTitle: book.title,
-					bookCover: book.cover
-				});
-		};
+		button.onclick = () => this.openBook(book);
 		return button;
 	}
 
@@ -669,9 +734,8 @@ export class WereadReadingWallPanel extends WereadPanel {
 	 */
 	private renderCalendar(books: ReadingWallBook[], summary: ReadingWallSummary): void {
 		const all = this.year === ALL_YEARS;
-		const footprint = this.template === 'footprint';
 		const card = this.bodyEl.createDiv({
-			cls: `weread-wall-calendar${all ? ' is-all-years' : ''}${footprint ? ' has-footprints' : ''}`
+			cls: `weread-wall-calendar${all ? ' is-all-years' : ''}`
 		});
 		const colors = shelfColors(resolveWallPalette('calendar', this.share()));
 		card.style.setProperty('--shelf-card', colors.card);
@@ -697,14 +761,12 @@ export class WereadReadingWallPanel extends WereadPanel {
 			cls: 'weread-wall-cal-year',
 			text: readingWallYearLabel(this.year, books)
 		});
-		title.createSpan({ cls: 'weread-wall-cal-sub', text: footprint ? '阅读足迹' : all ? '历年书架墙' : '年度书架墙' });
+		title.createSpan({ cls: 'weread-wall-cal-sub', text: all ? '历年书架墙' : '年度书架墙' });
 		const count = head.createDiv({ cls: 'weread-wall-cal-count' });
 		count.createSpan({ cls: 'weread-wall-cal-num', text: String(summary.count) });
 		const share = this.share();
-		count.createSpan({ cls: 'weread-wall-cal-unit', text: footprint ? '本读过' : '本读完' });
-		if (footprint && share.showReadingTime) {
-			count.createSpan({ cls: 'weread-wall-cal-unit', text: `· ${footprintDuration(summary.readingTime)}` });
-		} else if (share.showReadingTime) {
+		count.createSpan({ cls: 'weread-wall-cal-unit', text: '本读完' });
+		if (share.showReadingTime) {
 			// Hours read get the same large figure as the book count.
 			count.createSpan({ cls: 'weread-wall-cal-sep', text: '·', attr: { 'aria-hidden': 'true' } });
 			count.createSpan({
@@ -714,32 +776,22 @@ export class WereadReadingWallPanel extends WereadPanel {
 			count.createSpan({ cls: 'weread-wall-cal-unit', text: '小时' });
 		}
 		const grid = card.createDiv({ cls: 'weread-wall-cal-grid' });
-		readingWallSections(books, this.year, this.order).forEach((section, index) => {
+		readingWallSections(books, this.year, this.order).forEach((section) => {
 			const cell = grid.createDiv({
 				cls: `weread-wall-month${section.books.length ? '' : ' is-empty'}`,
 				attr: { 'data-section': section.label }
 			});
 			const label = cell.createDiv({ cls: 'weread-wall-month-head' });
 			label.createEl('b', { text: section.label });
-			const state = summary.monthStates?.[this.order === 'asc' ? index : 11 - index];
-			label.createSpan({ text: wallSectionLabel(section.books, state, share.showReadingTime) });
+			label.createSpan({ text: section.books.length ? `${section.books.length} 本` : '无' });
 			const strip = cell.createDiv({ cls: 'weread-wall-month-covers' });
-			for (const book of section.books) {
-				const button = this.cover(strip, book);
-				if (!footprint) continue;
-				button.addClass('is-footprint');
-				button.setAttribute('aria-label', button.title);
-				if (book.finishedThisMonth)
-					button.createSpan({ cls: 'weread-wall-finished', text: '✓', attr: { title: '当月读完' } });
-				if (share.showReadingTime)
-					button.createSpan({ cls: 'weread-wall-duration', text: footprintDuration(book.readingTime) });
-			}
+			for (const book of section.books) this.cover(strip, book);
 			this.attachBoards(strip);
 		});
 		this.renderFooter(
 			this.bodyEl,
 			'weread-wall-cal-foot',
-			[footprint ? FOOTPRINT_NOTE : `按读完时间${ORDER_LABELS[this.order]}`],
+			[`按读完时间${ORDER_LABELS[this.order]}`],
 			this.signature()
 		);
 	}
@@ -879,7 +931,8 @@ export class WereadReadingWallPanel extends WereadPanel {
 				order: this.order,
 				books,
 				summary,
-				layout: this.measureLayout()
+				layout: this.measureLayout(),
+				portrait: this.template === 'footprint' && this.bodyEl.classList.contains('is-portrait')
 			},
 			this.covers
 		).open();
@@ -892,6 +945,7 @@ export function readingWallFilename(year: ReadingWallYear, template: ReadingWall
 }
 
 type ExportInput = {
+	portrait?: boolean;
 	template: ReadingWallTemplate;
 	year: ReadingWallYear;
 	order: ReadingWallOrder;
@@ -940,6 +994,23 @@ export class WereadReadingWallExportModal extends Modal {
 			attr: { 'aria-label': '书墙图片预览' }
 		});
 		const side = layout.createDiv({ cls: 'weread-wall-export-side' });
+		if (this.input.template === 'footprint') {
+			this.preview.addClass('is-poster-preview');
+			const formats = side.createDiv({ cls: 'weread-wall-seg', attr: { role: 'group', 'aria-label': '海报比例' } });
+			for (const portrait of [false, true]) {
+				const button = formats.createEl('button', {
+					text: portrait ? '竖版 3:4' : '横版 3:2',
+					attr: { type: 'button', 'aria-pressed': String(portrait === !!this.input.portrait) }
+				});
+				button.onclick = () => {
+					if (portrait === !!this.input.portrait) return;
+					this.input.portrait = portrait;
+					for (const item of Array.from(formats.children))
+						item.setAttribute('aria-pressed', String(button === item));
+					void this.build();
+				};
+			}
+		}
 		this.renderSettings(side.createDiv({ cls: 'weread-wall-share-settings' }));
 		this.status = side.createEl('p', {
 			cls: 'weread-wall-export-status',
@@ -1099,6 +1170,8 @@ export class WereadReadingWallExportModal extends Modal {
 				options: this.options,
 				signature: this.signature.trim() || settings.user?.trim() || ''
 			});
+			// Let the reader see the new composition while Chromium encodes the full PNG.
+			if (this.input.template === 'footprint') this.preview.replaceChildren(canvas);
 			const blob = await pngBlob(canvas);
 			if (this.closed || generation !== this.generation) return;
 			const url = URL.createObjectURL(blob);

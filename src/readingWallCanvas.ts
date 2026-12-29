@@ -29,6 +29,7 @@ const SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
 
 export interface ReadingWallCanvasInput {
 	template: ReadingWallTemplate;
+	portrait?: boolean;
 	year: ReadingWallYear;
 	/** Calendar time order; defaults to oldest first. */
 	order?: ReadingWallOrder;
@@ -553,9 +554,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 	} as typeof CALENDAR_DEFAULT;
 	const margin = 24;
 	const footerH = 44;
-	const footprint = input.template === 'footprint';
-	const showTime = optionsOf(input).showReadingTime;
-	const plank = footprint ? 46 : WALL_BOARD.plank;
+	const plank = WALL_BOARD.plank;
 	const coverGap = 12;
 	const inset = 12;
 	const labelH = 18;
@@ -577,8 +576,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 		)
 	);
 	const cellH = (rows: number): number => labelH + labelGap + rows * (L.coverH + plank);
-	const stackHead = footprint && innerW < 320;
-	const headH = 34 + 22 + (stackHead ? 32 : 0);
+	const headH = 34 + 22;
 	const cardH =
 		L.padTop +
 		headH +
@@ -611,20 +609,17 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 			weight: 600
 		}
 	);
-	text(ctx, footprint ? '阅读足迹' : all ? '历年书架墙' : '年度书架墙', left + yearW + 8, top + 11, 15, colors.muted);
+	text(ctx, all ? '历年书架墙' : '年度书架墙', left + yearW + 8, top + 11, 15, colors.muted);
 	// Right-aligned run: [count] 本读完 · [hours] 小时, both figures large like the panel.
 	const parts: [string, boolean][] = [
 		[String(input.summary.count), true],
-		[footprint ? '本读过' : '本读完', false]
+		['本读完', false]
 	];
-	if (footprint && showTime)
-		parts.push(['·', false], [footprintDuration(input.summary.readingTime), false]);
-	else if (showTime)
+	if (optionsOf(input).showReadingTime)
 		parts.push(['·', false], [formatTotalHours(input.summary.readingTime), true], ['小时', false]);
-	const countY = top + (stackHead ? 32 : 0);
 	let cursor = right;
 	for (const [value, big] of [...parts].reverse()) {
-		const w = text(ctx, value, cursor, big ? countY + 3 : countY + 13, big ? 24 : 12, big ? colors.ink : colors.muted, {
+		const w = text(ctx, value, cursor, big ? top + 3 : top + 13, big ? 24 : 12, big ? colors.ink : colors.muted, {
 			weight: big ? 600 : 400,
 			align: 'right'
 		});
@@ -634,9 +629,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 	for (let r = 0; r < rowCount; r++) {
 		const h = cellH(shelves[r]);
 		for (let c = 0; c < columns; c++) {
-			const index = r * columns + c;
-			const section = sections[index];
-			const state = input.summary.monthStates?.[order === 'asc' ? index : 11 - index];
+			const section = sections[r * columns + c];
 			if (!section) continue;
 			const list = section.books;
 			const x = left + c * (colW + L.gap);
@@ -645,7 +638,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 			});
 			text(
 				ctx,
-				wallSectionLabel(list, state, showTime),
+				list.length ? `${list.length} 本` : '无',
 				x + colW - 4,
 				y + 2,
 				11,
@@ -658,23 +651,15 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 				const rowTop = y + labelH + labelGap + shelf * (L.coverH + plank);
 				drawShelfBoard(ctx, x, rowTop + L.coverH, colW, colors);
 				list.slice(shelf * perRow, (shelf + 1) * perRow).forEach((book, i) => {
-					const bx = x + inset + i * (L.coverW + coverGap);
-					const by = rowTop - WALL_BOARD.setback;
-					drawStandingBook(ctx, book, input.covers, bx, by, L.coverW, L.coverH);
-					if (footprint && showTime)
-						text(ctx, footprintDuration(book.readingTime), bx + L.coverW / 2,
-							by + L.coverH + 24, 11, colors.ink, { align: 'center' });
-					if (footprint && book.finishedThisMonth) {
-						const cx = bx + L.coverW - 12;
-						ctx.beginPath();
-						ctx.arc(cx, by + 12, 9, 0, 2 * Math.PI);
-						ctx.fillStyle = '#187450';
-						ctx.fill();
-						ctx.strokeStyle = '#fff';
-						ctx.lineWidth = 1;
-						ctx.stroke();
-						text(ctx, '✓', cx, by + 6, 12, '#fff', { align: 'center', weight: 600 });
-					}
+					drawStandingBook(
+						ctx,
+						book,
+						input.covers,
+						x + inset + i * (L.coverW + coverGap),
+						rowTop - WALL_BOARD.setback,
+						L.coverW,
+						L.coverH
+					);
 				});
 			}
 		}
@@ -685,7 +670,7 @@ function renderCalendar(input: ReadingWallCanvasInput): HTMLCanvasElement {
 		right: W - margin - 4,
 		y: H - footerH + 14,
 		size: 12,
-		stats: [footprint ? FOOTPRINT_NOTE : `按读完时间${ORDER_LABELS[order]}`]
+		stats: [`按读完时间${ORDER_LABELS[order]}`]
 	});
 	return canvas;
 }
@@ -999,8 +984,133 @@ function renderTop10(input: ReadingWallCanvasInput): HTMLCanvasElement {
 	return canvas;
 }
 
+type PosterSlot = { book: ReadingWallBook; x: number; y: number; w: number; h: number };
+
+/** Fixed print proportions. The panel adds focusable hit targets at these same positions. */
+export function renderFootprintPoster(
+	input: ReadingWallCanvasInput,
+	mount?: (slot: PosterSlot, paint: (image: HTMLImageElement) => void) => void
+): HTMLCanvasElement {
+	const portrait = input.portrait;
+	const [width, height, columns] = portrait ? [900, 1200, 2] : [1200, 800, 3];
+	const [canvas, ctx] = canvasFor(height, width);
+	const p = paletteOf(input);
+	const showTime = optionsOf(input).showReadingTime;
+	const pad = 36;
+	const gap = 36;
+	const right = width - pad;
+	const cellW = (width - pad * 2 - gap * (columns - 1)) / columns;
+	const cellH = (height - 88 - 48) / (12 / columns);
+	const rule = (x: number, y: number, w: number) => {
+		ctx.fillStyle = p.rule;
+		ctx.fillRect(x, y, w, 1);
+	};
+	paintBackground(ctx, p, width, height);
+	const yearW = text(ctx, String(input.year), pad, 17, 51, p.accent, { serif: true, weight: 600 });
+	spacing(ctx, '3px');
+	text(ctx, '阅读足迹', pad + yearW + 19, 30, 27, p.ink, { serif: true, weight: 600 });
+	spacing(ctx, '0px');
+	const finished = new Set(input.books.filter(b => b.finishedThisMonth).map(b => b.bookId));
+	const metrics = [[String(input.summary.count), '本读过'], [String(finished.size), '本读完']];
+	if (showTime) {
+		const minutes = Math.floor(input.summary.readingTime / 60);
+		metrics.push([String(Math.floor(minutes / 60)), '小时'], [String(minutes % 60), '分']);
+	}
+	let cursor = right;
+	for (const [value, label] of metrics.reverse()) {
+		cursor -= text(ctx, label, cursor, 39, 14, p.muted, { align: 'right' }) + 6;
+		cursor -= text(ctx, value, cursor, 24, 35, p.ink, { serif: true, align: 'right' });
+		cursor -= label === '分' ? 10 : 32;
+	}
+	rule(pad, 81, width - pad * 2);
+	const order = input.order ?? 'asc';
+	const sections = readingWallSections(input.books, input.year, order);
+	sections.forEach(({ books }, i) => {
+		const month = order === 'asc' ? i : 11 - i;
+		const state = input.summary.monthStates?.[month];
+		const x = pad + (i % columns) * (cellW + gap);
+		const y = 88 + Math.floor(i / columns) * cellH;
+		const label = wallSectionLabel(books, state, showTime);
+		const ink = books.length ? p.accent : p.muted;
+		text(ctx, String(month + 1).padStart(2, '0'), x, y + 6, 23, ink, { serif: true, weight: 600 });
+		text(ctx, '月', x + 29, y + 14, 12, ink);
+		const metaW = text(ctx, label, x + cellW, y + 12, 13, p.muted, { align: 'right' });
+		rule(x + 52, y + 19, cellW - metaW - 64);
+		if (!books.length) {
+			text(ctx, '—', x + cellW / 2, y + cellH / 2, 20, p.faint, { align: 'center' });
+			return;
+		}
+		// Use one line for ordinary months. Dense months subdivide their own cell only.
+		const rows = Math.ceil(books.length / 9);
+		const perRow = Math.ceil(books.length / rows);
+		const step = (cellH - 41) / rows;
+		const space = perRow > 5 ? 6 : 10;
+		const caption = showTime && rows <= 2;
+		const reserve = Math.min(step / 2, caption ? (rows === 1 ? 29 : 18) : 8);
+		const w = Math.min((step - reserve) * 0.7, (cellW + space) / Math.max(5, perRow) - space);
+		const h = w / 0.7;
+		const annotated = books.length <= 2;
+		const stride = annotated ? (cellW + 12) / books.length : w + space;
+		books.forEach((book, j) => {
+			const bx = x + (j % perRow) * stride;
+			const by = y + 39 + Math.floor(j / perRow) * step + Math.max(0, (step - h - (caption ? 24 : 0)) / 2);
+			const paint = (covers?: Map<string, CanvasImageSource>) => {
+				ctx.save();
+				shadow(ctx, 'rgba(0,0,0,0.30)', 6, 1, 3);
+				roundRect(ctx, bx, by, w, h, 2);
+				ctx.fillStyle = p.cell;
+				ctx.fill();
+				ctx.restore();
+				drawCover(ctx, book, covers, bx, by, w, h, 2);
+				if (book.finishedThisMonth) {
+					ctx.save();
+					const scale = Math.min(1, w / 42);
+					ctx.translate(bx + w - 19 * scale, by);
+					ctx.scale(scale, scale);
+					ctx.fillStyle = p.accent;
+					ctx.beginPath();
+					ctx.moveTo(0, 0);
+					ctx.lineTo(16, 0);
+					ctx.lineTo(16, 21);
+					ctx.lineTo(8, 17);
+					ctx.lineTo(0, 21);
+					ctx.fill();
+					text(ctx, '✓', 8, 2, 12, p.accentInk, { weight: 700, align: 'center' });
+					ctx.restore();
+				}
+			};
+			paint(input.covers);
+			mount?.({ book, x: bx / width, y: by / height, w: w / width, h: h / height },
+				image => paint(new Map([[book.bookId, image]])));
+			if (annotated) {
+				const tx = bx + w + 13;
+				const max = stride - w - 28;
+				const size = books.length === 1 ? 20 : 15;
+				font(ctx, size, 600, true);
+				const lines = wrapLines(ctx, book.title, max, 2);
+				const ty = by + h / 2 - (lines.length * (size + 4) + 20) / 2;
+				lines.forEach((line, n) =>
+					text(ctx, line, tx, ty + n * (size + 4), size, p.ink, { serif: true, weight: 600, max }));
+				text(ctx, book.author, tx, ty + lines.length * (size + 4) + 5, 12, p.muted, { max });
+			}
+			if (caption) {
+				const duration = w < 54 ? formatBadgeHours(book.readingTime) : footprintDuration(book.readingTime);
+				text(ctx, duration, bx + w / 2, by + h + (rows > 1 ? 3 : 7), w < 54 ? 10 : 12, p.muted,
+					{ align: 'center', max: w + 4 });
+			}
+		});
+	});
+	rule(pad, height - 46, width - pad * 2);
+	drawFooter(ctx, input, p, {
+		left: pad, right, y: height - 29, size: 12,
+		stats: ['✓ 当月读完', FOOTPRINT_NOTE]
+	});
+	return canvas;
+}
+
 export function renderReadingWallCanvas(input: ReadingWallCanvasInput): HTMLCanvasElement {
 	if (!input.books.length) throw new Error('这一年还没有可展示的书');
 	if (input.template === 'top10') return renderTop10(input);
+	if (input.template === 'footprint') return renderFootprintPoster(input);
 	return renderCalendar(input);
 }
