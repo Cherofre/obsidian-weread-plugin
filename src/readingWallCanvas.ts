@@ -1062,22 +1062,6 @@ export function renderFootprintPoster(
 				ctx.fill();
 				ctx.restore();
 				drawCover(ctx, book, covers, bx, by, w, h, 2);
-				if (book.finishedThisMonth) {
-					ctx.save();
-					const scale = Math.min(1, w / 42);
-					ctx.translate(bx + w - 19 * scale, by);
-					ctx.scale(scale, scale);
-					ctx.fillStyle = p.accent;
-					ctx.beginPath();
-					ctx.moveTo(0, 0);
-					ctx.lineTo(16, 0);
-					ctx.lineTo(16, 21);
-					ctx.lineTo(8, 17);
-					ctx.lineTo(0, 21);
-					ctx.fill();
-					text(ctx, '✓', 8, 2, 12, p.accentInk, { weight: 700, align: 'center' });
-					ctx.restore();
-				}
 			};
 			paint(input.covers);
 			mount?.({ book, x: bx / width, y: by / height, w: w / width, h: h / height },
@@ -1103,7 +1087,7 @@ export function renderFootprintPoster(
 	rule(pad, height - 46, width - pad * 2);
 	drawFooter(ctx, input, p, {
 		left: pad, right, y: height - 29, size: 12,
-		stats: ['✓ 当月读完', FOOTPRINT_NOTE]
+		stats: [FOOTPRINT_NOTE]
 	});
 	return canvas;
 }

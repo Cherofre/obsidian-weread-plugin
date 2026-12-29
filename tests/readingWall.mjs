@@ -792,7 +792,7 @@ test('footprints only use positive monthly book times, with unique annual counts
 		readLongest: [row('novel', 500)] }, shelf, new Set()).state, 'partial');
 });
 
-test('monthly footprint shows ongoing books, finish badge, missing months and matching PNG', {
+test('monthly footprint shows ongoing books, completion in tooltips only, missing months and matching PNG', {
 	skip: !chromeAvailable, timeout: 60000
 }, async (t) => {
 	const browser = await setup(t, 1100);
@@ -839,7 +839,10 @@ test('monthly footprint shows ongoing books, finish badge, missing months and ma
 	assert.equal(result.labels.filter(text => text.includes('当月读完')).length, 1);
 	assert.deepEqual(result.shown.size, [2400, 1600]);
 	assert.deepEqual(result.hidden.size, [1800, 2400]);
-	assert.equal(result.shown.out.filter(x => x === '✓').length, 1);
+	for (const poster of [result.shown, result.hidden]) {
+		assert(poster.out.includes('本读完'), 'keep the annual completion count');
+		assert(!poster.out.some(text => /✓|当月读完/.test(text)), 'no badges or legend on the poster');
+	}
 	assert(result.shown.out.includes('2 本 · 1时10分') && result.shown.out.includes('未加载'));
 	assert(result.shown.out.includes('仅统计微信读书月榜中的图书') || result.shown.out.some(v => v.includes('月榜')));
 	assert(!result.hidden.out.some(x => /\d[时分]|小时|^分$/.test(x)));
