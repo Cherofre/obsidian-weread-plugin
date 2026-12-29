@@ -4,7 +4,7 @@ import './helpers/nodeGlobals.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, basename } from 'node:path';
 import test from 'node:test';
 import { transformSync } from 'esbuild';
 import { writable } from 'svelte/store';
@@ -234,7 +234,7 @@ function fixture({
 					return { getLinesInString: (value) => value.split('\n') };
 				if (name.endsWith('sanitizeTitle')) return { sanitizeTitle: (value) => value };
 				if (
-					filename.endsWith('/main.ts') &&
+					basename(filename) === 'main.ts' &&
 					!['./src/fileManager', './src/syncNotebooks'].includes(name)
 				)
 					return {

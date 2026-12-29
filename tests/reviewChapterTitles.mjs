@@ -43,7 +43,7 @@ if (!Array.prototype.first)
 		},
 		configurable: true
 	});
-const template = readFileSync('src/themes/notebookTemplate.njk', 'utf8');
+const template = readFileSync('src/themes/notebookTemplate.njk', 'utf8').replace(/\r\n/g, '\n');
 const chapter = (chapterUid, title) => ({
 	chapterUid,
 	title,
